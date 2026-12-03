@@ -1,0 +1,124 @@
+name: Verify M18 source citation
+
+on:
+  push:
+    branches: [verify/m18-69803b0]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CANDIDATE: 69803b01f5e0ed02c3b5fc96196ffb3670c4a65e
+      PARENT_COMMIT: 5489cb9c0e4bd65d75a548a016719ea7417736bb
+      MATHLIB_COMMIT: fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+      GOLDBACH_COMMIT: e38d33760f9d2a94bf5e9a79c06dec0746f6a434
+      MODULE: lean/GoldbachCircleToolkit/ExplicitChebyshevMertensKit.lean
+      LEAN_NUM_THREADS: 2
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out the citation commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 69803b01f5e0ed02c3b5fc96196ffb3670c4a65e
+          fetch-depth: 2
+          persist-credentials: false
+          path: candidate
+
+      - name: Verify the input trees and install the pinned compiler
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = '3042a8d204e8061d6203ddd91daec97a0d9c85a7'
+          test "$(git rev-parse 'HEAD^')" = "$PARENT_COMMIT"
+          test "$(git rev-parse HEAD:verify.py)" = '295fec9aafc56f3d2d8d9ba953e9c8e550179e49'
+          mkdir -p "$RUNNER_TEMP/m18-results" "$RUNNER_TEMP/goldbach/lean"
+          printf '%s  %s\n' 'b1fc3e4c1601e6973de5bfb972c86fad32c8600f754c77cfe617fe25e6666b99' "$MODULE" | sha256sum -c -
+          git log -1 --format='%H %T %P' | tee "$RUNNER_TEMP/m18-results/source.txt"
+          sha256sum "$MODULE" verify.py scripts/verify_full_mathlib.py >> "$RUNNER_TEMP/m18-results/source.txt"
+          base_url="https://raw.githubusercontent.com/CGandGameEngineLearner/goldbach-proofs/$GOLDBACH_COMMIT/lean"
+          for file in lean-toolchain lakefile.toml lake-manifest.json; do
+            curl --proto '=https' -fsSL --retry 3 "$base_url/$file" -o "$RUNNER_TEMP/goldbach/lean/$file"
+          done
+          cd "$RUNNER_TEMP/goldbach/lean"
+          test "$(git hash-object lean-toolchain)" = 00f848359b1cdaf7c12cd6b7acc5b4364752e154
+          test "$(git hash-object lakefile.toml)" = c7644ee3f6b68976e533e8bc9ef25c6a98e494e3
+          test "$(git hash-object lake-manifest.json)" = 360c779fcbc7fed07d3e937bd85a4959bc79d2d8
+          sha256sum lean-toolchain lakefile.toml lake-manifest.json >> "$RUNNER_TEMP/m18-results/source.txt"
+          archive="$RUNNER_TEMP/lean-4.36.0-linux.tar.zst"
+          curl --proto '=https' -fsSL --retry 3 -o "$archive" 'https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst'
+          printf '%s  %s\n' '2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb' "$archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/lean-4.36.0-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Restore full Mathlib for the Goldbach lockfile
+        id: setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/goldbach/lean"
+          lean --version | tee "$RUNNER_TEMP/m18-results/lean-version.txt"
+          grep -F '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9' "$RUNNER_TEMP/m18-results/lean-version.txt"
+          lake exe cache get Mathlib
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = "$MATHLIB_COMMIT"
+          printf '%s  %s\n' '363d54c52d97d4862ef130b874519053f6f5da4095f1b825bf6d9cd8063ebee5' '.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean' | sha256sum -c -
+          df -h .
+
+      - name: Compile M18 and check each endpoint theorem's axioms
+        id: endpoints
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/m18-results"
+          failed=0
+          for theorem in strictSupportSum_bounds_iff_endpoints closedSupportSum_bounds_Icc_of_endpoints; do
+            log="$results/$theorem.log"
+            rc=0
+            python3 scripts/verify_full_mathlib.py "$MODULE" "GoldbachCircleToolkit.$theorem" \
+              --repo "$RUNNER_TEMP/goldbach" --allowed-axioms propext,Classical.choice,Quot.sound > "$log" 2>&1 || rc=$?
+            cat "$log"
+            printf '%s\n' "$rc" > "$results/$theorem.exit"
+            if [ "$rc" -ne 0 ]; then failed=1; fi
+          done
+          exit "$failed"
+
+      - name: Run the candidate's full module and axiom audit
+        id: full
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 verify.py --project "$RUNNER_TEMP/goldbach/lean" > "$RUNNER_TEMP/m18-results/full.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/m18-results/full.log"
+          printf '%s\n' "$rc" > "$RUNNER_TEMP/m18-results/full.exit"
+          exit "$rc"
+
+      - name: Reproduce any full-audit failure on the parent
+        if: ${{ !cancelled() && steps.full.outcome == 'failure' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C candidate worktree add --detach "$RUNNER_TEMP/parent" "$PARENT_COMMIT"
+          cd "$RUNNER_TEMP/parent"
+          test "$(git rev-parse HEAD)" = "$PARENT_COMMIT"
+          rc=0
+          python3 verify.py --project "$RUNNER_TEMP/goldbach/lean" > "$RUNNER_TEMP/m18-results/parent.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/m18-results/parent.log"
+          printf '%s\n' "$rc" > "$RUNNER_TEMP/m18-results/parent.exit"
+
+      - name: Save verification logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m18-verification
+          path: ${{ runner.temp }}/m18-results/
+          if-no-files-found: warn
+          retention-days: 14
