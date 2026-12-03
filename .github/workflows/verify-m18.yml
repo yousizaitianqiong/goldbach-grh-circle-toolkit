@@ -1,0 +1,236 @@
+name: Verify M18 endpoint documentation on the merged mainline
+
+on:
+  push:
+    branches: [verify/m18-227-772974c8]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'yousizaitianqiong/goldbach-grh-circle-toolkit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CANDIDATE: 994aa4e6d92299d6b427ae80dfde1a0646e67000
+      SOURCE_TREE: b2ba2d9ba326aca15d386fe01a5f67c9d84e067b
+      PARENT_COMMIT: 772974c8f20fac069334af52c598bd11f88d4f6c
+      GOLDBACH_COMMIT: e38d33760f9d2a94bf5e9a79c06dec0746f6a434
+      MATHLIB_COMMIT: fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+      LEAN_COMMIT: 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
+      MODULE: lean/GoldbachCircleToolkit/ExplicitChebyshevMertensKit.lean
+      CATALOG: docs/tooling/COMMUNITY_TOOLS_CATALOG.md
+      LEAN_NUM_THREADS: 2
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Open the run record
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/m18-227-main-results"
+          project="$RUNNER_TEMP/goldbach/lean"
+          mkdir -p "$results" "$project"
+          printf 'RESULTS=%s\nPROJECT=%s\n' "$results" "$project" >> "$GITHUB_ENV"
+          {
+            printf 'repository=%s\nref=%s\ndriver=%s\n' "$GITHUB_REPOSITORY" "$GITHUB_REF" "$GITHUB_SHA"
+            printf 'run_id=%s\nattempt=%s\nproject_commit=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GOLDBACH_COMMIT"
+            printf 'image=%s\nimage_version=%s\nrunner=%s\n' "$ImageOS" "$ImageVersion" "$RUNNER_NAME"
+            uname -sm
+            python --version
+            git --version
+          } | tee "$results/run.txt"
+          cat > "$RUNNER_TEMP/record" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          label=$1
+          shift
+          printf '%q ' "$@" > "$RESULTS/$label.command"
+          printf '\n' >> "$RESULTS/$label.command"
+          "$@" > "$RESULTS/$label.log" 2>&1
+          rc=$?
+          printf '%d\n' "$rc" > "$RESULTS/$label.exit"
+          cat "$RESULTS/$label.log"
+          exit "$rc"
+          SH
+          chmod +x "$RUNNER_TEMP/record"
+
+      - name: Check out the frozen candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 994aa4e6d92299d6b427ae80dfde1a0646e67000
+          fetch-depth: 2
+          persist-credentials: false
+          path: candidate
+
+      - name: Match the candidate, both changed files and verifier entry points
+        id: source
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git cat-file -p HEAD | sed -n '/^$/q;s/^parent //p')" = "$PARENT_COMMIT"
+          test "$(git rev-parse "HEAD:$CATALOG")" = 3f703924cdf5aad7c7a4d4f345fcb8bcc0f7715d
+          test "$(git rev-parse "HEAD:$MODULE")" = 163f81aac8b5c68605cbd123936ab16b8b33ba1b
+          test "$(git rev-parse HEAD:verify.py)" = 295fec9aafc56f3d2d8d9ba953e9c8e550179e49
+          test "$(git rev-parse HEAD:scripts/verify_full_mathlib.py)" = d0e4cb6d67548a1c52b0f98f636578fcd9070470
+          git diff --no-ext-diff --no-textconv --binary --full-index "$PARENT_COMMIT" HEAD > "$RESULTS/changes.patch"
+          {
+            git log -1 --format='%H %T %P'
+            git ls-tree -r HEAD -- "$CATALOG" "$MODULE" verify.py scripts/verify_full_mathlib.py
+            sha256sum "$CATALOG" "$MODULE" verify.py scripts/verify_full_mathlib.py "$RESULTS/changes.patch"
+          } | tee "$RESULTS/source.txt"
+          printf '%s  %s\n' \
+            114f45f60b2d2a7bc0d3e53c18ae816b5a04b64ad81f5ca5dbd25e695ba6b4f8 "$CATALOG" \
+            90588e6186866eb221e4b29634eb60dcc1a612a5fa612b03eaccaa48395505cd "$MODULE" \
+            a790764772c9853e7e0e0cbc6859aa72caaea5adb08fb5e7eaa7323db6266ace "$RESULTS/changes.patch" | sha256sum -c -
+          git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+          test "$(git cat-file -p "$GITHUB_SHA" | sed -n '/^$/q;s/^parent //p')" = "$CANDIDATE"
+          test "$(git diff --name-only "$CANDIDATE" "$GITHUB_SHA")" = .github/workflows/verify-m18.yml
+
+      - name: Run repository checks and export the M18 delivery fragment
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          record="$RUNNER_TEMP/record"
+          failed=0
+          "$record" main-guard python .github/scripts/main_guard.py || failed=1
+          "$record" catalog python scripts/check_tool_catalog.py || failed=1
+          "$record" links python scripts/check_links.py || failed=1
+          "$record" unittest python -m unittest discover -s tests || failed=1
+          "$record" export python scripts/to_delivery_fragment.py --module ExplicitChebyshevMertensKit --drop-header --out "$RESULTS/export" || failed=1
+          printf '%s  %s\n' 70ab6dff566d14a22bb5a78fbde78179e100e3d6575a114c3d5a933f867ce42e "$RESULTS/export/ExplicitChebyshevMertensKit.lean" | sha256sum -c - || failed=1
+          exit "$failed"
+
+      - name: Verify the project lock and the Lean distribution
+        id: compiler
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT"
+          url="https://raw.githubusercontent.com/CGandGameEngineLearner/goldbach-proofs/$GOLDBACH_COMMIT/lean"
+          for file in lean-toolchain lakefile.toml lake-manifest.json; do
+            curl --proto '=https' --fail --silent --show-error --location --retry 3 "$url/$file" -o "$file"
+          done
+          test "$(git hash-object lean-toolchain)" = 00f848359b1cdaf7c12cd6b7acc5b4364752e154
+          test "$(git hash-object lakefile.toml)" = c7644ee3f6b68976e533e8bc9ef25c6a98e494e3
+          test "$(git hash-object lake-manifest.json)" = 360c779fcbc7fed07d3e937bd85a4959bc79d2d8
+          test "$(< lean-toolchain)" = leanprover/lean4:v4.36.0
+          mkdir "$RESULTS/lock"
+          cp lean-toolchain lakefile.toml lake-manifest.json "$RESULTS/lock/"
+          archive="$RUNNER_TEMP/lean-4.36.0-linux.tar.zst"
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst -o "$archive"
+          sha256sum "$archive" | tee "$RESULTS/distribution.sha256"
+          printf '%s  %s\n' 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb "$archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/lean-4.36.0-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Restore the official Mathlib cache and verify the resolved dependencies
+        id: cache
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT"
+          { command -v lean; lean --version; lean --githash; lake --version; } | tee "$RESULTS/versions.txt"
+          test "$(lean --githash)" = "$LEAN_COMMIT"
+          "$RUNNER_TEMP/record" cache lake exe cache get Mathlib
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = "$MATHLIB_COMMIT"
+          olean=.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean
+          sha256sum "$olean" | tee "$RESULTS/mathlib-olean.sha256"
+          printf '%s  %s\n' 363d54c52d97d4862ef130b874519053f6f5da4095f1b825bf6d9cd8063ebee5 "$olean" | sha256sum -c -
+          cmp lake-manifest.json "$RESULTS/lock/lake-manifest.json"
+          python - <<'PY' | tee "$RESULTS/dependencies.tsv"
+          import json
+          import subprocess
+          from pathlib import Path
+
+          lock = json.loads(Path('lake-manifest.json').read_bytes())
+          for pkg in lock['packages']:
+              root = Path(lock['packagesDir']) / pkg['name']
+              def git(*args):
+                  return subprocess.check_output(['git', '-C', root, *args], text=True).strip()
+              remote = git('config', '--local', '--get', 'remote.origin.url')
+              rev = git('rev-parse', 'HEAD')
+              print(pkg['name'], rev, remote, sep='\t')
+              if rev != pkg['rev'] or remote.removesuffix('.git') != pkg['url'].removesuffix('.git'):
+                  raise SystemExit(f"Lake dependency differs from the manifest: {pkg['name']}")
+          PY
+
+      - name: Compile and print axioms for the strict and closed sums
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for theorem in strictSupportSum_bounds_iff_endpoints closedSupportSum_bounds_Icc_of_endpoints; do
+            "$RUNNER_TEMP/record" "$theorem" python scripts/verify_full_mathlib.py "$MODULE" "GoldbachCircleToolkit.$theorem" \
+              --repo "${PROJECT%/lean}" --allowed-axioms propext,Classical.choice,Quot.sound || failed=1
+          done
+          exit "$failed"
+
+      - name: Run the unmodified full verifier on the formal candidate
+        id: native
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/record" full python verify.py --project "$PROJECT"
+
+      - name: Rebuild and audit the frozen sources with an empty Examples output directory
+        if: ${{ !cancelled() && steps.native.outcome == 'failure' }}
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only the independently reproduced missing output directory has a recovery.
+          grep -E "^failed to write '.*/Examples/AnalyticDiskDivisorLogDerivDemo\\.olean': failed to create file$" "$RESULTS/full.log"
+          grep -Fx 'FAILED building Examples.AnalyticDiskDivisorLogDerivDemo (exit 1)' "$RESULTS/full.log"
+          export TMPDIR="$RUNNER_TEMP/full-verifier-tmp"
+          mkdir "$TMPDIR"
+          "$RUNNER_TEMP/record" full-prepared python verify.py --project "$PROJECT" &
+          verifier=$!
+          shopt -s nullglob
+          prepared=no
+          for ((i=0; i<600; i++)); do
+            roots=("$TMPDIR"/tmp*/GoldbachCircleToolkit)
+            if (( ${#roots[@]} == 1 )); then
+              examples="${roots[0]%/GoldbachCircleToolkit}/Examples"
+              test ! -e "$examples"
+              mkdir "$examples"
+              printf 'Created empty directory %s\n' "$examples" | tee "$RESULTS/full-directory.txt"
+              prepared=yes
+              break
+            fi
+            kill -0 "$verifier" 2>/dev/null || break
+            sleep 0.1
+          done
+          rc=0
+          wait "$verifier" || rc=$?
+          test "$prepared" = yes
+          exit "$rc"
+
+      - name: Hash the run record
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RESULTS"
+          find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload logs and the delivery fragment
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m18-227-main-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m18-227-main-results/
+          if-no-files-found: error
+          retention-days: 14
