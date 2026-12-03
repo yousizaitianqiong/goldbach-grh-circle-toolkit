@@ -1,4 +1,4 @@
-name: Verify M18 endpoint documentation on the synced tree
+name: Verify M18 with the examples output directory
 
 on:
   push:
@@ -87,7 +87,9 @@ jobs:
             90588e6186866eb221e4b29634eb60dcc1a612a5fa612b03eaccaa48395505cd "$MODULE" \
             a790764772c9853e7e0e0cbc6859aa72caaea5adb08fb5e7eaa7323db6266ace "$RESULTS/changes.patch" | sha256sum -c -
           git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
-          test "$(git cat-file -p "$GITHUB_SHA" | sed -n '/^$/q;s/^parent //p')" = "$CANDIDATE"
+          first_driver=3205aecf64270858e0fd6931c7c8a6084e261fdd
+          test "$(git cat-file -p "$GITHUB_SHA" | sed -n '/^$/q;s/^parent //p')" = "$first_driver"
+          test "$(git cat-file -p "$first_driver" | sed -n '/^$/q;s/^parent //p')" = "$CANDIDATE"
           test "$(git diff --name-only "$CANDIDATE" "$GITHUB_SHA")" = .github/workflows/verify-m18.yml
 
       - name: Run repository checks and export the M18 delivery fragment
@@ -175,13 +177,63 @@ jobs:
           done
           exit "$failed"
 
-      - name: Rebuild and audit every module discovered by verify.py
+      - name: Reproduce the first example write with and without its output directory
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         working-directory: candidate
         shell: bash
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/record" full python verify.py --project "$PROJECT"
+          sources="$PWD/lean"
+          work="$RUNNER_TEMP/example-directory-control"
+          mkdir -p "$work/GoldbachCircleToolkit"
+          cd "$PROJECT"
+          base_path=$(lake env python -c 'import os; print(os.environ["LEAN_PATH"])')
+          export LEAN_PATH="$work:$base_path"
+          record="$RUNNER_TEMP/record"
+          dependency=GoldbachCircleToolkit/AnalyticDiskDivisorLogDerivKit
+          demo=Examples/AnalyticDiskDivisorLogDerivDemo
+          "$record" probe-dependency lean -R "$sources" -o "$work/$dependency.olean" "$sources/$dependency.lean"
+          args=(lean -R "$sources" -o "$work/$demo.olean" "$sources/$demo.lean")
+          test ! -e "$work/Examples"
+          rc=0
+          "$record" probe-missing "${args[@]}" || rc=$?
+          test "$rc" -eq 1
+          grep -F "failed to write '$work/$demo.olean': failed to create file" "$RESULTS/probe-missing.log"
+          mkdir "$work/Examples"
+          "$record" probe-present "${args[@]}"
+          cmp "$RESULTS/probe-missing.command" "$RESULTS/probe-present.command"
+          test -s "$work/$demo.olean"
+          sha256sum "$sources/$demo.lean" "$sources/$dependency.lean" "$work/$dependency.olean" "$work/$demo.olean" | tee "$RESULTS/probe-files.sha256"
+
+      - name: Rebuild and audit the frozen sources with an empty Examples output directory
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP/full-verifier-tmp"
+          mkdir "$TMPDIR"
+          "$RUNNER_TEMP/record" full python verify.py --project "$PROJECT" &
+          verifier=$!
+          shopt -s nullglob
+          prepared=no
+          for ((i=0; i<600; i++)); do
+            roots=("$TMPDIR"/tmp*/GoldbachCircleToolkit)
+            if (( ${#roots[@]} == 1 )); then
+              examples="${roots[0]%/GoldbachCircleToolkit}/Examples"
+              test ! -e "$examples"
+              mkdir "$examples"
+              printf 'Created empty directory %s\n' "$examples" | tee "$RESULTS/full-directory.txt"
+              prepared=yes
+              break
+            fi
+            kill -0 "$verifier" 2>/dev/null || break
+            sleep 0.1
+          done
+          rc=0
+          wait "$verifier" || rc=$?
+          test "$prepared" = yes
+          exit "$rc"
 
       - name: Hash the run record
         if: always()
@@ -196,7 +248,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: m18-227-verification-${{ github.run_attempt }}
+          name: m18-227-examples-directory-${{ github.run_attempt }}
           path: ${{ runner.temp }}/m18-227-results/
           if-no-files-found: error
           retention-days: 14
